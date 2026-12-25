@@ -58,5 +58,6 @@ jobs:
             Test & Build
             PR title
             Audit workflows
+            semgrep-cloud-platform/scan
           # macOS runners can take a while to be queued.
           grace-seconds: "180"
