@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/digorgonzola/disk-cleaner/compare/v0.3.1...v0.3.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **core:** keep command output that arrives as the process exits ([#23](https://github.com/digorgonzola/disk-cleaner/issues/23)) ([8bcceac](https://github.com/digorgonzola/disk-cleaner/commit/8bcceac4aaa62f4adff0c5468d65d8cf1df95261))
+
 ## [0.3.1](https://github.com/digorgonzola/disk-cleaner/compare/v0.3.0...v0.3.1) (2026-11-17)
 
 
