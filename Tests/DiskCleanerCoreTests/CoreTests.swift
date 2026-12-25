@@ -918,3 +918,47 @@ struct ProcessTreeTests {
         #expect(check.stdout.isEmpty, "sleep \(marker) is still running: \(check.stdout)")
     }
 }
+
+struct ProcessOutputTests {
+    /// Output that arrives just before the process exits must not be lost: an empty
+    /// `git status` reads as a clean worktree. Many short commands at once make the pipe
+    /// callback and the termination callback overlap.
+    @Test func concurrentShortCommandsKeepTheirOutput() async throws {
+        let workers = 16
+        let runsPerWorker = 200
+        let bad = try await withThrowingTaskGroup(of: [String].self) { group in
+            for worker in 0..<workers {
+                group.addTask {
+                    var bad: [String] = []
+                    for run in 0..<runsPerWorker {
+                        let text = "\(worker)-\(run)"
+                        let output = try await ProcessRunner.run("/bin/echo", [text])
+                        if !output.succeeded || output.stdout != text + "\n" {
+                            bad.append("\(text): status \(output.status), stdout '\(output.stdout)'")
+                        }
+                    }
+                    return bad
+                }
+            }
+            return try await group.reduce(into: []) { $0 += $1 }
+        }
+        #expect(bad.isEmpty, "\(bad.count) of \(workers * runsPerWorker) runs: \(bad.prefix(5))")
+    }
+
+    /// More than a pipe holds, so both the pipe callback and the final read contribute.
+    @Test func largeOutputIsCompleteAndInOrder() async throws {
+        let output = try await ProcessRunner.run("/usr/bin/seq", ["1", "100000"])
+        #expect(output.succeeded)
+        let expected = (1...100_000).map { "\($0)\n" }.joined()
+        #expect(output.stdout == expected, "\(output.stdout.utf8.count) of \(expected.utf8.count) bytes")
+    }
+
+    /// A background child inherits the pipe, so EOF comes long after the command has ended.
+    @Test func doesNotWaitForAGrandchildThatHoldsThePipe() async throws {
+        let started = Date()
+        let output = try await ProcessRunner.run("/bin/sh", ["-c", "/bin/sleep 20 & echo done"])
+        #expect(output.succeeded)
+        #expect(output.stdout == "done\n")
+        #expect(Date().timeIntervalSince(started) < 10)
+    }
+}
