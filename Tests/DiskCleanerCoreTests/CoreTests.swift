@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import DiskCleanerCore
 
@@ -921,11 +922,31 @@ struct ProcessTreeTests {
 
 struct ProcessOutputTests {
     /// Output that arrives just before the process exits must not be lost: an empty
-    /// `git status` reads as a clean worktree. Many short commands at once make the pipe
-    /// callback and the termination callback overlap.
+    /// `git status` reads as a clean worktree. The pipe callback and the termination callback
+    /// can read at the same time, so when either read returns, bytes that were in the pipe
+    /// before must be in the buffer, whichever of the two took them.
+    @Test func overlappingReadsNeverHideOutput() throws {
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let fd = reader.fileDescriptor
+        try #require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0)
+        let misses = OSAllocatedUnfairLock(initialState: 0)
+        for _ in 0..<20_000 {
+            let buffer = OutputBuffer()
+            try pipe.fileHandleForWriting.write(contentsOf: Data("x".utf8))
+            DispatchQueue.concurrentPerform(iterations: 2) { _ in
+                buffer.readAvailable(from: reader)
+                if buffer.text != "x" { misses.withLock { $0 += 1 } }
+            }
+        }
+        let count = misses.withLock { $0 }
+        #expect(count == 0, "\(count) reads returned before the output was in the buffer")
+    }
+
+    /// The same through real processes.
     @Test func concurrentShortCommandsKeepTheirOutput() async throws {
         let workers = 16
-        let runsPerWorker = 200
+        let runsPerWorker = 50
         let bad = try await withThrowingTaskGroup(of: [String].self) { group in
             for worker in 0..<workers {
                 group.addTask {

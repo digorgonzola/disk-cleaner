@@ -10,11 +10,24 @@ public struct ProcessOutput: Sendable {
 }
 
 /// Collects pipe output from Foundation's callback threads.
-private final class OutputBuffer: @unchecked Sendable {
+final class OutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
 
-    func append(_ chunk: Data) { lock.withLock { data.append(chunk) } }
+    /// Moves everything the pipe holds now into the buffer, without waiting for more. The
+    /// descriptor must be non-blocking.
+    func readAvailable(from handle: FileHandle) {
+        var bytes = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = read(handle.fileDescriptor, &chunk, chunk.count)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { break }
+            bytes.append(chunk, count: count)
+        }
+        lock.withLock { data.append(bytes) }
+    }
+
     var text: String { lock.withLock { String(decoding: data, as: UTF8.self) } }
 }
 
@@ -52,8 +65,14 @@ enum ProcessRunner {
 
         let stdout = OutputBuffer()
         let stderr = OutputBuffer()
-        stdoutPipe.fileHandleForReading.readabilityHandler = { stdout.append($0.availableData) }
-        stderrPipe.fileHandleForReading.readabilityHandler = { stderr.append($0.availableData) }
+        for (pipe, buffer) in [(stdoutPipe, stdout), (stderrPipe, stderr)] {
+            let reader = pipe.fileHandleForReading
+            // Only the read end: the child's write end stays blocking.
+            let fd = reader.fileDescriptor
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            // Not `availableData`: it can throw on an empty non-blocking descriptor.
+            reader.readabilityHandler = { buffer.readAvailable(from: $0) }
+        }
 
         let handle = ProcessHandle(process)
         let timeoutTask = Task.detached {
@@ -69,7 +88,7 @@ enum ProcessRunner {
                     // (for example one started by a shell rc file) can keep the pipe open.
                     for (pipe, buffer) in [(stdoutPipe, stdout), (stderrPipe, stderr)] {
                         pipe.fileHandleForReading.readabilityHandler = nil
-                        buffer.append(readAvailable(pipe.fileHandleForReading))
+                        buffer.readAvailable(from: pipe.fileHandleForReading)
                     }
                     continuation.resume(returning: finished.terminationStatus)
                 }
@@ -87,19 +106,6 @@ enum ProcessRunner {
         timeoutTask.cancel()
         let timedOut = (try? await timeoutTask.value) == true
         return ProcessOutput(status: status, stdout: stdout.text, stderr: stderr.text, timedOut: timedOut)
-    }
-
-    private static func readAvailable(_ handle: FileHandle) -> Data {
-        let fd = handle.fileDescriptor
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            let count = read(fd, &buffer, buffer.count)
-            guard count > 0 else { break }
-            data.append(buffer, count: count)
-        }
-        return data
     }
 }
 
