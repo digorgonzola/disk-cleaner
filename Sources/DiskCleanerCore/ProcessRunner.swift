@@ -16,16 +16,20 @@ final class OutputBuffer: @unchecked Sendable {
 
     /// Moves everything the pipe holds now into the buffer, without waiting for more. The
     /// descriptor must be non-blocking.
+    ///
+    /// Read and append are one step under the lock. If the bytes left the pipe first, the
+    /// final read at process exit could find it empty and return before they were appended,
+    /// and the lost output of `git status` would read as a clean worktree.
     func readAvailable(from handle: FileHandle) {
-        var bytes = Data()
-        var chunk = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            let count = read(handle.fileDescriptor, &chunk, chunk.count)
-            if count < 0, errno == EINTR { continue }
-            guard count > 0 else { break }
-            bytes.append(chunk, count: count)
+        lock.withLock {
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = read(handle.fileDescriptor, &chunk, chunk.count)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { break }
+                data.append(chunk, count: count)
+            }
         }
-        lock.withLock { data.append(bytes) }
     }
 
     var text: String { lock.withLock { String(decoding: data, as: UTF8.self) } }
