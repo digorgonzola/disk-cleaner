@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import DiskCleanerCore
 
@@ -916,5 +917,69 @@ struct ProcessTreeTests {
         try await Task.sleep(for: .milliseconds(300))
         let check = try await ProcessRunner.run("/usr/bin/pgrep", ["-f", "sleep \(marker)"])
         #expect(check.stdout.isEmpty, "sleep \(marker) is still running: \(check.stdout)")
+    }
+}
+
+struct ProcessOutputTests {
+    /// Output that arrives just before the process exits must not be lost: an empty
+    /// `git status` reads as a clean worktree. The pipe callback and the termination callback
+    /// can read at the same time, so when either read returns, bytes that were in the pipe
+    /// before must be in the buffer, whichever of the two took them.
+    @Test func overlappingReadsNeverHideOutput() throws {
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let fd = reader.fileDescriptor
+        try #require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0)
+        let misses = OSAllocatedUnfairLock(initialState: 0)
+        for _ in 0..<20_000 {
+            let buffer = OutputBuffer()
+            try pipe.fileHandleForWriting.write(contentsOf: Data("x".utf8))
+            DispatchQueue.concurrentPerform(iterations: 2) { _ in
+                buffer.readAvailable(from: reader)
+                if buffer.text != "x" { misses.withLock { $0 += 1 } }
+            }
+        }
+        let count = misses.withLock { $0 }
+        #expect(count == 0, "\(count) reads returned before the output was in the buffer")
+    }
+
+    /// The same through real processes.
+    @Test func concurrentShortCommandsKeepTheirOutput() async throws {
+        let workers = 16
+        let runsPerWorker = 50
+        let bad = try await withThrowingTaskGroup(of: [String].self) { group in
+            for worker in 0..<workers {
+                group.addTask {
+                    var bad: [String] = []
+                    for run in 0..<runsPerWorker {
+                        let text = "\(worker)-\(run)"
+                        let output = try await ProcessRunner.run("/bin/echo", [text])
+                        if !output.succeeded || output.stdout != text + "\n" {
+                            bad.append("\(text): status \(output.status), stdout '\(output.stdout)'")
+                        }
+                    }
+                    return bad
+                }
+            }
+            return try await group.reduce(into: []) { $0 += $1 }
+        }
+        #expect(bad.isEmpty, "\(bad.count) of \(workers * runsPerWorker) runs: \(bad.prefix(5))")
+    }
+
+    /// More than a pipe holds, so both the pipe callback and the final read contribute.
+    @Test func largeOutputIsCompleteAndInOrder() async throws {
+        let output = try await ProcessRunner.run("/usr/bin/seq", ["1", "100000"])
+        #expect(output.succeeded)
+        let expected = (1...100_000).map { "\($0)\n" }.joined()
+        #expect(output.stdout == expected, "\(output.stdout.utf8.count) of \(expected.utf8.count) bytes")
+    }
+
+    /// A background child inherits the pipe, so EOF comes long after the command has ended.
+    @Test func doesNotWaitForAGrandchildThatHoldsThePipe() async throws {
+        let started = Date()
+        let output = try await ProcessRunner.run("/bin/sh", ["-c", "/bin/sleep 20 & echo done"])
+        #expect(output.succeeded)
+        #expect(output.stdout == "done\n")
+        #expect(Date().timeIntervalSince(started) < 10)
     }
 }
